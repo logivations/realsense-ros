@@ -32,10 +32,25 @@ void BaseRealSenseNode::setup()
     SetBaseStream();
     setupFilters();
     setCallbackFunctions();
-    monitoringProfileChanges();
+    // Parameter overrides that differ from a default run their callbacks while the node is set up
+    // (Parameters::setParam), so align_depth.enable: true raises _is_align_depth_changed here.
+    // The first updateSensors() below applies that state anyway. Left set, the flags made the
+    // monitoring thread tear down and recreate every video publisher right after start-up, while
+    // the first frames were being published from librealsense's thread and the services were
+    // created on this one: "double free or corruption" in amr_perception at a restart
+    // (kauf-amr2 10.12.2026). The monitoring thread starts last, so it only sees later changes.
+    clearPendingProfileChanges();
     updateSensors();
     publishServices();
     publishActions();
+    monitoringProfileChanges();
+}
+
+void BaseRealSenseNode::clearPendingProfileChanges()
+{
+    std::lock_guard<std::mutex> lock_guard(_profile_changes_mutex);
+    _is_profile_changed = false;
+    _is_align_depth_changed = false;
 }
 
 void BaseRealSenseNode::monitoringProfileChanges()
@@ -124,21 +139,31 @@ void BaseRealSenseNode::setAvailableSensors()
 
     ROS_INFO_STREAM("Sync Mode: " << ((_sync_frames)?"On":"Off"));
 
+    // The frame callbacks run on librealsense's threads and publish through the publisher maps,
+    // which updateSensors() replaces on the profile-change thread: shared _publishers_mutex here,
+    // exclusive in stopPublishers()/startPublishers().
     std::function<void(rs2::frame)> frame_callback_function = [this](rs2::frame frame){
         bool is_filter(_filters.end() != find_if(_filters.begin(), _filters.end(), [](std::shared_ptr<NamedFilter> f){return (f->is_enabled()); }));
         if (_sync_frames || is_filter)
             this->_asyncer.invoke(frame);
         else
+        {
+            std::shared_lock<std::shared_timed_mutex> publishers_lock(_publishers_mutex);
             frame_callback(frame);
+        }
     };
 
     std::function<void(rs2::frame)> imu_callback_function = [this](rs2::frame frame){
+        std::shared_lock<std::shared_timed_mutex> publishers_lock(_publishers_mutex);
         imu_callback(frame);
         if (_imu_sync_method != imu_sync_method::NONE)
             imu_callback_sync(frame);
     };
 
-    std::function<void(rs2::frame)> multiple_message_callback_function = [this](rs2::frame frame){multiple_message_callback(frame, _imu_sync_method);};
+    std::function<void(rs2::frame)> multiple_message_callback_function = [this](rs2::frame frame){
+        std::shared_lock<std::shared_timed_mutex> publishers_lock(_publishers_mutex);
+        multiple_message_callback(frame, _imu_sync_method);
+    };
 
     std::function<void()> update_sensor_func = [this](){
         {
@@ -181,12 +206,15 @@ void BaseRealSenseNode::setCallbackFunctions()
 {
     _asyncer.start([this](rs2::frame f)
     {
+        std::shared_lock<std::shared_timed_mutex> publishers_lock(_publishers_mutex);
         frame_callback(f);
     });
 }
 
 void BaseRealSenseNode::stopPublishers(const std::vector<stream_profile>& profiles)
 {
+    // Not around sensor->stop(): that waits for a frame callback which may hold the shared lock.
+    std::unique_lock<std::shared_timed_mutex> publishers_lock(_publishers_mutex);
     for (auto& profile : profiles)
     {
         stream_index_pair sip(profile.stream_type(), profile.stream_index());
@@ -217,6 +245,7 @@ void BaseRealSenseNode::stopPublishers(const std::vector<stream_profile>& profil
 
 void BaseRealSenseNode::startPublishers(const std::vector<stream_profile>& profiles, const RosSensor& sensor)
 {
+    std::unique_lock<std::shared_timed_mutex> publishers_lock(_publishers_mutex);
     const std::string module_name(create_graph_resource_name(rs2_to_ros(sensor.get_info(RS2_CAMERA_INFO_NAME))));
     for (auto& profile : profiles)
     {
@@ -335,6 +364,7 @@ void BaseRealSenseNode::startPublishers(const std::vector<stream_profile>& profi
 
 void BaseRealSenseNode::startRGBDPublisherIfNeeded()
 {
+    std::unique_lock<std::shared_timed_mutex> publishers_lock(_publishers_mutex);
     _rgbd_publisher.reset();
     if(_enable_rgbd && !_rgbd_publisher)
     {
@@ -356,7 +386,7 @@ void BaseRealSenseNode::startRGBDPublisherIfNeeded()
 
 void BaseRealSenseNode::updateSensors()
 {
-    std::lock_guard<std::mutex> lock_guard(_update_sensor_mutex);
+    std::lock_guard<std::recursive_mutex> lock_guard(_update_sensor_mutex);
     try{
         stopRequiredSensors();
 
@@ -416,6 +446,8 @@ void BaseRealSenseNode::stopRequiredSensors()
                     ROS_INFO_STREAM("Stopping Sensor: " << module_name);
                     sensor->stop();
                 }
+                // Without a sensor stop the frame callbacks keep running: stopPublishers() takes
+                // _publishers_mutex against them.
                 stopPublishers(active_profiles);
             }
         }

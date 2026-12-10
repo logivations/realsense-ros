@@ -173,8 +173,13 @@ void BaseRealSenseNode::hardwareResetRequest()
 
 void BaseRealSenseNode::publishTopics()
 {
-    getParameters();
-    setup();
+    {
+        // getParameters() already starts the dynamic TF thread (tf_publish_rate), which creates
+        // its broadcaster while setup() creates the publishers and services of the same node.
+        std::lock_guard<std::recursive_mutex> lock_guard(_update_sensor_mutex);
+        getParameters();
+        setup();
+    }
     ROS_INFO_STREAM("RealSense Node Is Up!");
 }
 
