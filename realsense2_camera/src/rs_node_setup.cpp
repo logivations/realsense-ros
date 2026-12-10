@@ -32,10 +32,25 @@ void BaseRealSenseNode::setup()
     SetBaseStream();
     setupFilters();
     setCallbackFunctions();
-    monitoringProfileChanges();
+    // Parameter overrides that differ from a default run their callbacks while the node is set up
+    // (Parameters::setParam), so align_depth.enable: true raises _is_align_depth_changed here.
+    // The first updateSensors() below applies that state anyway. Left set, the flags made the
+    // monitoring thread tear down and recreate every video publisher right after start-up, while
+    // the first frames were being published from librealsense's thread and the services were
+    // created on this one: "double free or corruption" in amr_perception at a restart
+    // (kauf-amr2 10.12.2026). The monitoring thread starts last, so it only sees later changes.
+    clearPendingProfileChanges();
     updateSensors();
     publishServices();
     publishActions();
+    monitoringProfileChanges();
+}
+
+void BaseRealSenseNode::clearPendingProfileChanges()
+{
+    std::lock_guard<std::mutex> lock_guard(_profile_changes_mutex);
+    _is_profile_changed = false;
+    _is_align_depth_changed = false;
 }
 
 void BaseRealSenseNode::monitoringProfileChanges()
@@ -405,17 +420,12 @@ void BaseRealSenseNode::stopRequiredSensors()
                                                             )))
             {
                 std::vector<stream_profile> active_profiles = sensor->get_active_streams();
-                if (is_profile_changed
-                        #if defined (ACCELERATE_GPU_WITH_GLSL)
-                            || _is_accelerate_gpu_with_glsl_changed
-                        #endif
-                    )
-                {
-                    // Start/stop sensors only if profile or gpu acceleration status was changed
-                    // No need to start/stop sensors if align_depth was changed
-                    ROS_INFO_STREAM("Stopping Sensor: " << module_name);
-                    sensor->stop();
-                }
+                // Stop the sensor before its publishers go, also when only align_depth changed:
+                // publishFrame() runs on librealsense's frame thread and uses the publisher maps
+                // without a lock, so erasing them while the sensor streams freed publishers in use.
+                // RosSensor::stop() returns at once for a sensor that is not streaming.
+                ROS_INFO_STREAM("Stopping Sensor: " << module_name);
+                sensor->stop();
                 stopPublishers(active_profiles);
             }
         }
@@ -463,17 +473,9 @@ void BaseRealSenseNode::startUpdatedSensors()
                         }
                     }
 
-                    if (is_profile_changed
-                            #if defined (ACCELERATE_GPU_WITH_GLSL)
-                                || _is_accelerate_gpu_with_glsl_changed
-                            #endif
-                        )
-                    {
-                        // Start/stop sensors only if profile or gpu acceleration was changed
-                        // No need to start/stop sensors if align_depth was changed
-                        ROS_INFO_STREAM("Starting Sensor: " << module_name);
-                        sensor->start(wanted_profiles);
-                    }
+                    // Stopped in stopRequiredSensors() whenever its publishers were replaced.
+                    ROS_INFO_STREAM("Starting Sensor: " << module_name);
+                    sensor->start(wanted_profiles);
 
                     if (sensor->rs2::sensor::is<rs2::depth_sensor>())
                     {

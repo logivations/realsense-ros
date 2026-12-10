@@ -281,6 +281,7 @@ namespace realsense2_camera
         
         void startDiagnosticsUpdater();
         void monitoringProfileChanges();
+        void clearPendingProfileChanges();
         void publish_temperature();
         void setAvailableSensors();
         void setCallbackFunctions();
