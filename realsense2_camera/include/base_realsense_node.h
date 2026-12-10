@@ -324,7 +324,11 @@ namespace realsense2_camera
         bool _publish_tf;
         double _tf_publish_rate, _diagnostics_period;
         std::mutex _publish_tf_mutex;
-        std::mutex _update_sensor_mutex;
+        // Held while publishers, services or broadcasters of _node are created or destroyed: rcl's
+        // per-node type cache (rcl_node_type_cache_register_type/unregister_type) is not thread safe,
+        // and setup, the profile-change thread and the dynamic TF thread all do that. Recursive:
+        // publishTopics() holds it around setup(), which calls updateSensors().
+        std::recursive_mutex _update_sensor_mutex;
         std::mutex _profile_changes_mutex;
         std::mutex _publish_dynamic_tf_mutex;
 

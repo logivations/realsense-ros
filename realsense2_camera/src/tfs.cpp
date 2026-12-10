@@ -239,6 +239,8 @@ void BaseRealSenseNode::publishDynamicTransforms()
 {
     if (!_dynamic_tf_broadcaster)
     {
+        // Publishers of _node are created and destroyed under _update_sensor_mutex only.
+        std::lock_guard<std::recursive_mutex> update_lock(_update_sensor_mutex);
         _dynamic_tf_broadcaster = std::make_shared<tf2_ros::TransformBroadcaster>(_node);
     }
 
@@ -248,7 +250,12 @@ void BaseRealSenseNode::publishDynamicTransforms()
     {
         _cv_tf.wait_for(lock, std::chrono::milliseconds((int)(1000.0/_tf_publish_rate)), 
                                         [&]{return (!(_is_running && _tf_publish_rate > 0));});
+        if (!(_is_running && _tf_publish_rate > 0))
+            break;
         {
+            // restartStaticTransformBroadcaster() destroys and creates a publisher of _node,
+            // so not while updateSensors() replaces the image publishers on another thread.
+            std::lock_guard<std::recursive_mutex> update_lock(_update_sensor_mutex);
             std::lock_guard<std::mutex> lock_guard(_publish_tf_mutex);
             rclcpp::Time t = _node.now();
             try

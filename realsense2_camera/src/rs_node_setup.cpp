@@ -371,7 +371,7 @@ void BaseRealSenseNode::startRGBDPublisherIfNeeded()
 
 void BaseRealSenseNode::updateSensors()
 {
-    std::lock_guard<std::mutex> lock_guard(_update_sensor_mutex);
+    std::lock_guard<std::recursive_mutex> lock_guard(_update_sensor_mutex);
     try{
         stopRequiredSensors();
 
