@@ -139,21 +139,31 @@ void BaseRealSenseNode::setAvailableSensors()
 
     ROS_INFO_STREAM("Sync Mode: " << ((_sync_frames)?"On":"Off"));
 
+    // The frame callbacks run on librealsense's threads and publish through the publisher maps,
+    // which updateSensors() replaces on the profile-change thread: shared _publishers_mutex here,
+    // exclusive in stopPublishers()/startPublishers().
     std::function<void(rs2::frame)> frame_callback_function = [this](rs2::frame frame){
         bool is_filter(_filters.end() != find_if(_filters.begin(), _filters.end(), [](std::shared_ptr<NamedFilter> f){return (f->is_enabled()); }));
         if (_sync_frames || is_filter)
             this->_asyncer.invoke(frame);
         else
+        {
+            std::shared_lock<std::shared_timed_mutex> publishers_lock(_publishers_mutex);
             frame_callback(frame);
+        }
     };
 
     std::function<void(rs2::frame)> imu_callback_function = [this](rs2::frame frame){
+        std::shared_lock<std::shared_timed_mutex> publishers_lock(_publishers_mutex);
         imu_callback(frame);
         if (_imu_sync_method != imu_sync_method::NONE)
             imu_callback_sync(frame);
     };
 
-    std::function<void(rs2::frame)> multiple_message_callback_function = [this](rs2::frame frame){multiple_message_callback(frame, _imu_sync_method);};
+    std::function<void(rs2::frame)> multiple_message_callback_function = [this](rs2::frame frame){
+        std::shared_lock<std::shared_timed_mutex> publishers_lock(_publishers_mutex);
+        multiple_message_callback(frame, _imu_sync_method);
+    };
 
     std::function<void()> update_sensor_func = [this](){
         {
@@ -196,12 +206,15 @@ void BaseRealSenseNode::setCallbackFunctions()
 {
     _asyncer.start([this](rs2::frame f)
     {
+        std::shared_lock<std::shared_timed_mutex> publishers_lock(_publishers_mutex);
         frame_callback(f);
     });
 }
 
 void BaseRealSenseNode::stopPublishers(const std::vector<stream_profile>& profiles)
 {
+    // Not around sensor->stop(): that waits for a frame callback which may hold the shared lock.
+    std::unique_lock<std::shared_timed_mutex> publishers_lock(_publishers_mutex);
     for (auto& profile : profiles)
     {
         stream_index_pair sip(profile.stream_type(), profile.stream_index());
@@ -232,6 +245,7 @@ void BaseRealSenseNode::stopPublishers(const std::vector<stream_profile>& profil
 
 void BaseRealSenseNode::startPublishers(const std::vector<stream_profile>& profiles, const RosSensor& sensor)
 {
+    std::unique_lock<std::shared_timed_mutex> publishers_lock(_publishers_mutex);
     const std::string module_name(create_graph_resource_name(rs2_to_ros(sensor.get_info(RS2_CAMERA_INFO_NAME))));
     for (auto& profile : profiles)
     {
@@ -350,6 +364,7 @@ void BaseRealSenseNode::startPublishers(const std::vector<stream_profile>& profi
 
 void BaseRealSenseNode::startRGBDPublisherIfNeeded()
 {
+    std::unique_lock<std::shared_timed_mutex> publishers_lock(_publishers_mutex);
     _rgbd_publisher.reset();
     if(_enable_rgbd && !_rgbd_publisher)
     {
@@ -420,12 +435,19 @@ void BaseRealSenseNode::stopRequiredSensors()
                                                             )))
             {
                 std::vector<stream_profile> active_profiles = sensor->get_active_streams();
-                // Stop the sensor before its publishers go, also when only align_depth changed:
-                // publishFrame() runs on librealsense's frame thread and uses the publisher maps
-                // without a lock, so erasing them while the sensor streams freed publishers in use.
-                // RosSensor::stop() returns at once for a sensor that is not streaming.
-                ROS_INFO_STREAM("Stopping Sensor: " << module_name);
-                sensor->stop();
+                if (is_profile_changed
+                        #if defined (ACCELERATE_GPU_WITH_GLSL)
+                            || _is_accelerate_gpu_with_glsl_changed
+                        #endif
+                    )
+                {
+                    // Start/stop sensors only if profile or gpu acceleration status was changed
+                    // No need to start/stop sensors if align_depth was changed
+                    ROS_INFO_STREAM("Stopping Sensor: " << module_name);
+                    sensor->stop();
+                }
+                // Without a sensor stop the frame callbacks keep running: stopPublishers() takes
+                // _publishers_mutex against them.
                 stopPublishers(active_profiles);
             }
         }
@@ -473,9 +495,17 @@ void BaseRealSenseNode::startUpdatedSensors()
                         }
                     }
 
-                    // Stopped in stopRequiredSensors() whenever its publishers were replaced.
-                    ROS_INFO_STREAM("Starting Sensor: " << module_name);
-                    sensor->start(wanted_profiles);
+                    if (is_profile_changed
+                            #if defined (ACCELERATE_GPU_WITH_GLSL)
+                                || _is_accelerate_gpu_with_glsl_changed
+                            #endif
+                        )
+                    {
+                        // Start/stop sensors only if profile or gpu acceleration was changed
+                        // No need to start/stop sensors if align_depth was changed
+                        ROS_INFO_STREAM("Starting Sensor: " << module_name);
+                        sensor->start(wanted_profiles);
+                    }
 
                     if (sensor->rs2::sensor::is<rs2::depth_sensor>())
                     {

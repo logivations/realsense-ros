@@ -60,6 +60,7 @@
 
 #include <queue>
 #include <mutex>
+#include <shared_mutex>
 #include <atomic>
 #include <thread>
 
@@ -329,6 +330,9 @@ namespace realsense2_camera
         // and setup, the profile-change thread and the dynamic TF thread all do that. Recursive:
         // publishTopics() holds it around setup(), which calls updateSensors().
         std::recursive_mutex _update_sensor_mutex;
+        // Shared by the frame callbacks while they publish, exclusive while the image, info,
+        // metadata, extrinsics, IMU and RGBD publishers are created or erased.
+        std::shared_timed_mutex _publishers_mutex;
         std::mutex _profile_changes_mutex;
         std::mutex _publish_dynamic_tf_mutex;
 
