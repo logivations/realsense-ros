@@ -324,7 +324,7 @@ if(BUILD_TESTING)
           std_srvs
           std_msgs
        )
-       target_link_libraries(${_test_name} ${OpenCV_LIBS})
+       target_link_libraries(${_test_name} ${PROJECT_NAME} ${OpenCV_LIBS})
     endforeach()
   endforeach()
 

@@ -253,8 +253,8 @@ void BaseRealSenseNode::publishDynamicTransforms()
         if (!(_is_running && _tf_publish_rate > 0))
             break;
         {
-            // restartStaticTransformBroadcaster() destroys and creates a publisher of _node,
-            // so not while updateSensors() replaces the image publishers on another thread.
+            // Not while updateSensors() erases the transforms of the stopped streams and replaces
+            // _static_tf_broadcaster in publishStaticTransforms().
             std::lock_guard<std::recursive_mutex> update_lock(_update_sensor_mutex);
             std::lock_guard<std::mutex> lock_guard(_publish_tf_mutex);
             rclcpp::Time t = _node.now();
@@ -262,7 +262,12 @@ void BaseRealSenseNode::publishDynamicTransforms()
             {
                 for(auto& msg : _static_tf_msgs)
                     msg.header.stamp = t;
-                restartStaticTransformBroadcaster();
+                // Repeat on the same publisher: a new one every period is a change of the ROS graph,
+                // which every process handles and foxglove_bridge answers with a scan of the whole
+                // graph. Late joiners get the last message (transient local), and a changed set of
+                // streams comes with a new publisher from publishStaticTransforms().
+                if (!_static_tf_broadcaster)
+                    restartStaticTransformBroadcaster();
                 _static_tf_broadcaster->sendTransform(_static_tf_msgs);
             }
             catch(const std::exception& e)
